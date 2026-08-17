@@ -2,12 +2,18 @@ const express = require('express');
 const cors = require('cors');
 const dotenv = require('dotenv');
 const connectDB = require('./config/db');
+const { getRedisClient } = require('./config/redis');
 
 // Load environment variables
 dotenv.config();
 
 // Connect to MongoDB database
 connectDB();
+
+// Connect to Redis
+getRedisClient().catch(err => {
+  console.error('Failed to initialize Redis on startup:', err);
+});
 
 const app = express();
 

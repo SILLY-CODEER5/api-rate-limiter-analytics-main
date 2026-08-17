@@ -36,10 +36,10 @@ const getAnalytics = (req, res) => {
  * @route   POST /api/analytics/reset
  * @access  Private
  */
-const resetAnalytics = (req, res) => {
+const resetAnalytics = async (req, res) => {
   try {
     analyticsService.resetAnalytics();
-    rateLimiterService.resetAllLimits();
+    await rateLimiterService.resetAllLimits();
 
     return res.status(200).json({
       success: true,

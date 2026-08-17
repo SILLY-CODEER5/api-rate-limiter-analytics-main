@@ -1,7 +1,7 @@
 const rateLimiterService = require('../services/rateLimiterService');
 const analyticsService = require('../services/analyticsService');
 
-const rateLimiter = (req, res, next) => {
+const rateLimiter = async (req, res, next) => {
   // Ensure user is authenticated and attached by protect middleware
   if (!req.user) {
     return res.status(500).json({
@@ -14,7 +14,7 @@ const rateLimiter = (req, res, next) => {
   const plan = req.user.plan || 'free';
 
   // Check rate limit status
-  const limitStatus = rateLimiterService.checkLimit(userId, plan);
+  const limitStatus = await rateLimiterService.checkLimit(userId, plan);
   const planDetails = rateLimiterService.PLAN_LIMITS[plan];
   const limitValue = planDetails ? planDetails.limit : 10;
 

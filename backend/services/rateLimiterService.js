@@ -1,7 +1,4 @@
-// In-memory stores for each rate-limiting algorithm
-const fixedWindowMap = new Map();  // Key: userId -> Value: { lastWindowId, count }
-const slidingLogMap = new Map();   // Key: userId -> Value: Array of timestamps (ms)
-const tokenBucketMap = new Map();  // Key: userId -> Value: { tokens, lastRefilled }
+const { getRedisClient } = require('../config/redis');
 
 let activeAlgorithm = 'fixed-window'; // Default algorithm
 
@@ -11,26 +8,26 @@ const PLAN_LIMITS = {
 };
 
 /**
- * Fixed Window Counter Algorithm
+ * Fixed Window Counter Algorithm using Redis
  */
-const fixedWindowCheck = (userId, limit, windowMs) => {
+const fixedWindowCheck = async (userId, limit, windowMs) => {
+  const redisClient = await getRedisClient();
   const now = Date.now();
   const currentWindowId = Math.floor(now / windowMs);
+  const key = `rl:fw:${userId}:${currentWindowId}`;
 
-  let userRecord = fixedWindowMap.get(userId);
-
-  // If new window or user doesn't exist, reset count
-  if (!userRecord || userRecord.lastWindowId !== currentWindowId) {
-    userRecord = { lastWindowId: currentWindowId, count: 0 };
-  }
-
-  userRecord.count += 1;
-  fixedWindowMap.set(userId, userRecord);
+  const multi = redisClient.multi();
+  multi.incr(key);
+  // Set expiry only on first increment
+  multi.expire(key, Math.ceil(windowMs / 1000) * 2); // Expiry slightly longer than window
+  
+  const results = await multi.exec();
+  const count = results[0];
 
   const nextWindowTime = (currentWindowId + 1) * windowMs;
   const retryAfter = Math.ceil((nextWindowTime - now) / 1000);
 
-  if (userRecord.count > limit) {
+  if (count > limit) {
     return {
       allowed: false,
       remaining: 0,
@@ -40,109 +37,148 @@ const fixedWindowCheck = (userId, limit, windowMs) => {
 
   return {
     allowed: true,
-    remaining: Math.max(0, limit - userRecord.count),
+    remaining: Math.max(0, limit - count),
     retryAfter: 0
   };
 };
 
 /**
- * Sliding Window Log Algorithm
+ * Sliding Window Log Algorithm using Redis Sorted Sets
  */
-const slidingLogCheck = (userId, limit, windowMs) => {
+const slidingLogCheck = async (userId, limit, windowMs) => {
+  const redisClient = await getRedisClient();
   const now = Date.now();
-  
-  if (!slidingLogMap.has(userId)) {
-    slidingLogMap.set(userId, []);
-  }
-
-  let log = slidingLogMap.get(userId);
-
-  // Clean log of timestamps older than 1 minute (windowMs)
+  const key = `rl:sl:${userId}`;
   const windowBoundary = now - windowMs;
-  log = log.filter(timestamp => timestamp > windowBoundary);
 
-  if (log.length < limit) {
-    log.push(now);
-    slidingLogMap.set(userId, log);
+  const multi = redisClient.multi();
+  // Remove old requests
+  multi.zRemRangeByScore(key, 0, windowBoundary);
+  // Add new request
+  multi.zAdd(key, [{ score: now, value: `${now}-${Math.random().toString(36).substring(7)}` }]);
+  // Count requests in current window
+  multi.zCard(key);
+  // Update expiry to keep database clean
+  multi.expire(key, Math.ceil(windowMs / 1000));
+  
+  const results = await multi.exec();
+  const currentRequestCount = results[2];
+
+  if (currentRequestCount > limit) {
+    // If blocked, we should probably remove the request we just added to not punish the user forever,
+    // but standard sliding log usually counts dropped requests too. For fairness, we'll remove it.
+    await redisClient.zPopMax(key);
+    
+    // Find oldest request to calculate retry
+    const oldestReq = await redisClient.zRange(key, 0, 0, { WITHSCORES: true });
+    let retryAfter = Math.ceil(windowMs / 1000);
+    if (oldestReq && oldestReq.length > 0) {
+      const oldestTime = parseFloat(oldestReq[0].score);
+      retryAfter = Math.ceil((oldestTime + windowMs - now) / 1000);
+    }
+    
     return {
-      allowed: true,
-      remaining: limit - log.length,
-      retryAfter: 0
+      allowed: false,
+      remaining: 0,
+      retryAfter: Math.max(1, retryAfter)
     };
   }
 
-  // Rate limit exceeded
-  slidingLogMap.set(userId, log);
-  const oldestRequestTime = log[0];
-  const nextAvailableTime = oldestRequestTime + windowMs;
-  const retryAfter = Math.ceil((nextAvailableTime - now) / 1000);
-
   return {
-    allowed: false,
-    remaining: 0,
-    retryAfter: Math.max(1, retryAfter)
+    allowed: true,
+    remaining: limit - currentRequestCount,
+    retryAfter: 0
   };
 };
 
 /**
- * Token Bucket Algorithm
+ * Token Bucket Algorithm using Redis Lua Script for Atomicity
  */
-const tokenBucketCheck = (userId, limit, windowMs) => {
+const tokenBucketCheck = async (userId, limit, windowMs) => {
+  const redisClient = await getRedisClient();
   const now = Date.now();
   const windowSeconds = windowMs / 1000;
   const refillRate = limit / windowSeconds; // tokens per second
+  const key = `rl:tb:${userId}`;
 
-  let bucket = tokenBucketMap.get(userId);
+  const luaScript = `
+    local key = KEYS[1]
+    local limit = tonumber(ARGV[1])
+    local refillRate = tonumber(ARGV[2])
+    local now = tonumber(ARGV[3])
+    
+    local bucket = redis.call('HMGET', key, 'tokens', 'lastRefilled')
+    local tokens = tonumber(bucket[1])
+    local lastRefilled = tonumber(bucket[2])
+    
+    if tokens == nil then
+      tokens = limit
+      lastRefilled = now
+    else
+      local elapsedSeconds = (now - lastRefilled) / 1000
+      local tokensToAdd = elapsedSeconds * refillRate
+      tokens = math.min(limit, tokens + tokensToAdd)
+      lastRefilled = now
+    end
+    
+    if tokens >= 1 then
+      tokens = tokens - 1
+      redis.call('HMSET', key, 'tokens', tokens, 'lastRefilled', lastRefilled)
+      redis.call('EXPIRE', key, math.ceil(limit / refillRate))
+      return { 1, math.floor(tokens), 0 }
+    else
+      local tokensNeeded = 1 - tokens
+      local retryAfter = math.ceil(tokensNeeded / refillRate)
+      return { 0, 0, retryAfter }
+    end
+  `;
 
-  if (!bucket) {
-    bucket = { tokens: limit, lastRefilled: now };
-  }
+  try {
+    const result = await redisClient.eval(luaScript, {
+      keys: [key],
+      arguments: [limit.toString(), refillRate.toString(), now.toString()]
+    });
 
-  // Refill tokens based on elapsed time
-  const elapsedSeconds = (now - bucket.lastRefilled) / 1000;
-  const tokensToAdd = elapsedSeconds * refillRate;
-  
-  bucket.tokens = Math.min(limit, bucket.tokens + tokensToAdd);
-  bucket.lastRefilled = now;
+    const allowed = result[0] === 1;
+    const remaining = result[1];
+    const retryAfter = result[2];
 
-  if (bucket.tokens >= 1) {
-    bucket.tokens -= 1;
-    tokenBucketMap.set(userId, bucket);
+    if (!allowed) {
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfter: Math.max(1, retryAfter)
+      };
+    }
+
     return {
       allowed: true,
-      remaining: Math.floor(bucket.tokens),
+      remaining: remaining,
       retryAfter: 0
     };
+  } catch (err) {
+    console.error('Redis Token Bucket Script Error:', err);
+    // Fallback to allow if redis script fails
+    return { allowed: true, remaining: 0, retryAfter: 0 };
   }
-
-  // Bucket is empty, request denied
-  tokenBucketMap.set(userId, bucket);
-  const tokensNeeded = 1 - bucket.tokens;
-  const retryAfter = Math.ceil(tokensNeeded / refillRate);
-
-  return {
-    allowed: false,
-    remaining: 0,
-    retryAfter: Math.max(1, retryAfter)
-  };
 };
 
 /**
  * Main handler to check if request is allowed based on active algorithm
  */
-const checkLimit = (userId, plan = 'free') => {
+const checkLimit = async (userId, plan = 'free') => {
   const settings = PLAN_LIMITS[plan] || PLAN_LIMITS.free;
   const limit = settings.limit;
   const windowMs = settings.windowMs;
 
   switch (activeAlgorithm) {
     case 'sliding-log':
-      return slidingLogCheck(userId, limit, windowMs);
+      return await slidingLogCheck(userId, limit, windowMs);
     case 'token-bucket':
-      return tokenBucketCheck(userId, limit, windowMs);
+      return await tokenBucketCheck(userId, limit, windowMs);
     case 'fixed-window':
     default:
-      return fixedWindowCheck(userId, limit, windowMs);
+      return await fixedWindowCheck(userId, limit, windowMs);
   }
 };
 
@@ -164,12 +200,18 @@ const setAlgorithm = (algorithm) => {
 const getAlgorithm = () => activeAlgorithm;
 
 /**
- * Reset memory state (useful for tests or admin panel)
+ * Reset Redis state (useful for tests or admin panel)
  */
-const resetAllLimits = () => {
-  fixedWindowMap.clear();
-  slidingLogMap.clear();
-  tokenBucketMap.clear();
+const resetAllLimits = async () => {
+  try {
+    const redisClient = await getRedisClient();
+    const keys = await redisClient.keys('rl:*');
+    if (keys.length > 0) {
+      await redisClient.del(keys);
+    }
+  } catch (err) {
+    console.error('Failed to reset Redis limits', err);
+  }
 };
 
 module.exports = {
