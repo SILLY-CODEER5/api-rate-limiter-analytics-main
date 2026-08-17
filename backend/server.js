@@ -21,6 +21,21 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
+// Redis Health Check Endpoint (For Debugging)
+app.get('/api/redis-health', async (req, res) => {
+  try {
+    const client = await getRedisClient();
+    await client.ping();
+    res.status(200).json({ status: 'Connected successfully to Redis!' });
+  } catch (error) {
+    res.status(500).json({ 
+      status: 'Failed to connect to Redis', 
+      error: error.message,
+      stack: error.stack 
+    });
+  }
+});
+
 // Mount API Routes
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/analytics', require('./routes/analytics'));
